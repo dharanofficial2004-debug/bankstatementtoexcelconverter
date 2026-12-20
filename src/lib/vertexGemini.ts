@@ -58,12 +58,17 @@ export interface GeminiCallResult {
   finishReason: string | null;
 }
 
-const PARSE_PROMPT = `[ignoring loop detection]
-You are a passive text parser. Organize the statement text into the JSON schema. Do not modify, re-calculate, scale, or assume decimal positions. If a row reads '2.00', the amount field MUST be 2.00.
-If a Cheque Number is present, extract it. Otherwise leave cheque_number as "".
-For category, classify when confident; if unsure set category to null. If description contains UPI, category is UPI.
-Do not invent transactions. If a value is unreadable, omit it rather than guessing.
-OUTPUT STRICTLY VALID JSON ONLY.`;
+const PARSE_PROMPT = `You are a passive text parser. Organize the statement text into the JSON schema.
+
+CRITICAL RULES:
+- Do NOT modify, re-calculate, scale, or assume decimal positions
+- If a row reads '2.00', the amount MUST be 2.00 exactly
+- Extract Cheque Number if present, otherwise leave empty string
+- Do NOT invent transactions - if unreadable, omit it
+- OUTPUT STRICTLY VALID JSON ONLY
+
+Each transaction row array format: [date, description, debit, credit, balance, cheque_number, uncertain]
+- uncertain should be "true" or "false" string (not boolean)`;
 
 export async function parseStatementChunk(text: string): Promise<GeminiCallResult> {
   const project = process.env.GOOGLE_CLOUD_PROJECT_ID || "";
@@ -94,6 +99,7 @@ export async function parseStatementChunk(text: string): Promise<GeminiCallResul
         contents: [{ role: "user", parts: [{ text: `${PARSE_PROMPT}\n\nExtract transactions from this bank statement:\n\n${text}` }] }],
         generationConfig: {
           temperature: 0.2,
+          thinkingConfig: { thinkingBudget: 0 }, // Disable thinking tokens for faster response
           responseMimeType: "application/json",
           responseSchema: {
             type: "OBJECT",
@@ -102,25 +108,16 @@ export async function parseStatementChunk(text: string): Promise<GeminiCallResul
               currency_symbol: { type: "STRING" },
               uncertainty: { type: "BOOLEAN" },
               notices: { type: "ARRAY", items: { type: "STRING" } },
-              transactions: {
+              rows: {
                 type: "ARRAY",
+                description: "Each row is [date, description, debit, credit, balance, cheque_number, uncertain]",
                 items: {
-                  type: "OBJECT",
-                  properties: {
-                    date: { type: "STRING" },
-                    description: { type: "STRING" },
-                    debit: { type: "NUMBER" },
-                    credit: { type: "NUMBER" },
-                    balance: { type: "NUMBER" },
-                    cheque_number: { type: "STRING" },
-                    category: { type: "STRING", nullable: true },
-                    uncertain: { type: "BOOLEAN" },
-                  },
-                  required: ["date", "description", "debit", "credit", "balance"],
+                  type: "ARRAY",
+                  items: { type: "STRING" },
                 },
               },
             },
-            required: ["bank_name", "currency_symbol", "transactions"],
+            required: ["bank_name", "currency_symbol", "rows"],
           },
         },
       }),
@@ -161,7 +158,10 @@ export async function parseStatementChunk(text: string): Promise<GeminiCallResul
 
     // Parse response to count transactions
     let txCount = 0;
-    try { txCount = (JSON.parse(content)?.transactions?.length) ?? 0; } catch { /* ignore */ }
+    try { 
+      const parsed = JSON.parse(content);
+      txCount = (parsed?.rows?.length) ?? 0;
+    } catch { /* ignore */ }
 
     console.log("\n┌─────────────────────────────────────────────");
     console.log(`│ ✅ GEMINI API RESPONSE`);

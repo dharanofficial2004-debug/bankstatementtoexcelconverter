@@ -51,3 +51,7 @@ uploaded_sample.pdf
 !src/content/fr/*.json
 !docs/seo/fr-before.json
 !docs/seo/fr-validation.json
+
+# IMPORTANT: OCR models in public/ should be committed for static serving
+# public/ocr-models/*.onnx (committed)
+# public/onnx/*.wasm (committed)

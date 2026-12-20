@@ -1,13 +1,18 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  webpack: (config, { isServer }) => {
+    // Alias server binaries to false in client bundles
+    if (!isServer) {
+      config.resolve.alias = {
+        ...config.resolve.alias,
+        sharp: false,
+        canvas: false,
+      };
+    }
+    
+    return config;
+  },
   experimental: {
-    serverComponentsExternalPackages: [
-      "pdf-parse",
-      "pdfjs-dist",
-      "pdfexcavator",
-      "canvas",
-      "sharp",
-    ],
     // Limit parallel build workers so static generation fits in memory on
     // small machines (prevents "Fatal process out of memory" during build).
     cpus: 2,
@@ -52,6 +57,20 @@ const nextConfig = {
   },
   async headers() {
     return [
+      {
+        // Enable Cross-Origin Isolation for all routes to unlock SharedArrayBuffer & WebGPU
+        source: "/:path*",
+        headers: [
+          {
+            key: "Cross-Origin-Opener-Policy",
+            value: "same-origin",
+          },
+          {
+            key: "Cross-Origin-Embedder-Policy",
+            value: "credentialless",
+          },
+        ],
+      },
       {
         source: "/app",
         headers: [

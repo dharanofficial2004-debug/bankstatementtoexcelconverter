@@ -23,7 +23,7 @@ function getRoutes(baseDir: string, currentDir: string = ""): string[] {
         entry.name === "app" ||
         entry.name === "auth" ||
         (currentDir === "" &&
-          ["ar-bh", "ar-jo", "ar-kw", "banks", "blog", "de", "fr", "uk", "us"].includes(entry.name))
+          ["ar-bh", "ar-jo", "ar-kw", "banks", "blog", "de", "fr", "singapore", "uk", "us"].includes(entry.name))
       ) {
         continue;
       }

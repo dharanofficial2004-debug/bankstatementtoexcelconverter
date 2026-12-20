@@ -130,10 +130,24 @@ export async function POST(request: NextRequest) {
       .eq("id", jobId);
 
     // ── 5. Call Gemini synchronously ───────────────────────────────────────
-    let parsed: { transactions?: RawTx[]; bank_name?: string; currency_symbol?: string; notices?: string[] };
+    let parsed: { transactions?: RawTx[]; rows?: string[][]; bank_name?: string; currency_symbol?: string; notices?: string[] };
     try {
       const result = await parseStatementChunk(text);
-      parsed = JSON.parse(result.text);
+      const raw = JSON.parse(result.text);
+      // Gemini returns rows: [[date, desc, debit, credit, balance, cheque, uncertain], ...]
+      // Normalize to transactions array of objects
+      if (Array.isArray(raw?.rows) && raw.rows.length > 0 && !Array.isArray(raw?.transactions)) {
+        raw.transactions = (raw.rows as string[][]).map((row) => ({
+          date: row[0] ?? "",
+          description: row[1] ?? "",
+          debit: row[2] ?? "",
+          credit: row[3] ?? "",
+          balance: row[4] ?? "",
+          cheque_number: row[5] ?? "",
+          uncertain: row[6] === "true",
+        }));
+      }
+      parsed = raw;
     } catch {
       await supabaseAdmin
         .from("conversion_jobs")

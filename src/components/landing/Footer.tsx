@@ -14,7 +14,7 @@ export default function Footer() {
   return (
     <footer className="bg-white border-t border-slate-200">
       <div className="max-w-7xl mx-auto px-4 py-14">
-        <div className="grid gap-10 xl:grid-cols-[1.8fr_1fr_1fr_1fr_1fr_1fr]">
+        <div className="grid gap-10 xl:grid-cols-[1.8fr_1fr_1fr_1fr_1fr_1fr_1fr]">
           <div className="space-y-4">
             <Link href="/" className="inline-flex items-center gap-3">
               <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-primary-600 text-white shadow-sm shadow-primary-200">
@@ -134,6 +134,12 @@ export default function Footer() {
                 Main sitemap
               </Link>
               <Link
+                href="/singapore/sitemap.xml"
+                className="block hover:text-primary-600 transition-colors"
+              >
+                Singapore sitemap
+              </Link>
+              <Link
                 href="/fr/sitemap.xml"
                 className="block hover:text-primary-600 transition-colors"
               >
@@ -144,6 +150,50 @@ export default function Footer() {
                 className="block hover:text-primary-600 transition-colors"
               >
                 U.S. sitemap
+              </Link>
+            </div>
+          </div>
+
+          <div>
+            <p className="text-sm font-semibold text-slate-900 uppercase tracking-[0.18em] mb-4">
+              Singapore Banks
+            </p>
+            <div className="space-y-3 text-sm text-slate-600">
+              <Link
+                href="/singapore"
+                className="block hover:text-primary-600 transition-colors"
+              >
+                Singapore converter
+              </Link>
+              <Link
+                href="/singapore/dbs-bank-statement-to-excel"
+                className="block hover:text-primary-600 transition-colors"
+              >
+                DBS Bank
+              </Link>
+              <Link
+                href="/singapore/posb-bank-statement-to-excel"
+                className="block hover:text-primary-600 transition-colors"
+              >
+                POSB
+              </Link>
+              <Link
+                href="/singapore/ocbc-bank-statement-to-excel"
+                className="block hover:text-primary-600 transition-colors"
+              >
+                OCBC Bank
+              </Link>
+              <Link
+                href="/singapore/uob-bank-statement-to-excel"
+                className="block hover:text-primary-600 transition-colors"
+              >
+                UOB
+              </Link>
+              <Link
+                href="/singapore"
+                className="block hover:text-primary-600 transition-colors"
+              >
+                View all 12 banks →
               </Link>
             </div>
           </div>
