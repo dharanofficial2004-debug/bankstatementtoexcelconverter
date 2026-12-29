@@ -130,11 +130,18 @@ export default function RootLayout({
   return (
     <html lang={lang} dir={dir}>
       <head>
+        <meta name="google-adsense-account" content="ca-pub-9449292571530077" />
         {/* Preconnect to external origins used above-the-fold — saves 200–400ms
             on first load by establishing TCP/TLS before the browser needs them. */}
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
         <link rel="dns-prefetch" href="https://www.googletagmanager.com" />
         <link rel="dns-prefetch" href="https://www.clarity.ms" />
+        <Script
+          id="google-adsense"
+          strategy="afterInteractive"
+          src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9449292571530077"
+          crossOrigin="anonymous"
+        />
         <Script
           strategy="afterInteractive"
           src="https://www.googletagmanager.com/gtag/js?id=G-D1BQKKX3CJ"
