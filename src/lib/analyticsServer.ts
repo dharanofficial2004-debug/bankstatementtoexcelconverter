@@ -5,6 +5,7 @@ import { hashSecretValue, clientIp } from "./identity";
 
 export type EventType =
   | "page_view"
+  | "cta_click"
   | "upload"
   | "extract"
   | "convert"

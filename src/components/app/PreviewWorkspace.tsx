@@ -4,13 +4,21 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import LoginModal from "./LoginModal";
-import { ChevronLeft, Download, FileSpreadsheet, Loader2, Upload, UserRound } from "lucide-react";
+import { ChevronLeft, Download, Loader2, Upload, UserRound, CheckCircle2, Lock } from "lucide-react";
 import { useToast } from "@/components/ui/Toast";
 import { supabase, isSupabaseConfigured } from "@/lib/supabase";
 import type { Sheet, Transaction } from "@/lib/types";
 import { calculateConversionSummary } from "@/lib/conversionSession";
 import { Modal } from "@/components/ui/Modal";
-import { LIFETIME_PRICE_USD, MONTHLY_PRICE_USD } from "@/lib/pricing";
+import { UserSidebar } from "@/components/app/UserSidebar";
+import { PaygSliderCard } from "@/components/app/PaygSliderCard";
+import {
+  SidebarProvider,
+  SidebarInset,
+  SidebarTrigger,
+} from "@/components/admin/ui/sidebar";
+import { Badge } from "@/components/admin/ui/badge";
+import "@/app/admin/admin.css";
 
 const Spreadsheet = dynamic(() => import("./Spreadsheet"), { ssr: false });
 
@@ -172,10 +180,22 @@ export default function PreviewWorkspace({ conversionId }: { conversionId: strin
         ? "Monthly plan pending"
         : "Free plan";
 
+  const getAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
+    const headers: Record<string, string> = {};
+    if (isSupabaseConfigured() && supabase) {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (session?.access_token) {
+        headers.Authorization = `Bearer ${session.access_token}`;
+      }
+    }
+    return headers;
+  }, []);
+
   // ── Load result from server when job is ready ────────────────────────────
   const loadResult = useCallback(async () => {
     try {
-      const res = await fetch(`/api/jobs/${conversionId}/result`);
+      const headers = await getAuthHeaders();
+      const res = await fetch(`/api/jobs/${conversionId}/result`, { headers });
       if (!res.ok) return;
       const data = await res.json();
       const result = data.result as JobResult;
@@ -197,12 +217,13 @@ export default function PreviewWorkspace({ conversionId }: { conversionId: strin
     } catch {
       // will show "expired" state
     }
-  }, [conversionId]);
+  }, [conversionId, getAuthHeaders]);
 
   // ── Poll job status ───────────────────────────────────────────────────────
   const poll = useCallback(async () => {
     try {
-      const res = await fetch(`/api/jobs/${conversionId}`);
+      const headers = await getAuthHeaders();
+      const res = await fetch(`/api/jobs/${conversionId}`, { headers });
       if (!res.ok) {
         setJobStatus("failed");
         return;
@@ -234,7 +255,7 @@ export default function PreviewWorkspace({ conversionId }: { conversionId: strin
       // retry on network error
       pollRef.current = setTimeout(poll, 5000);
     }
-  }, [conversionId, loadResult]);
+  }, [conversionId, getAuthHeaders, loadResult]);
 
   useEffect(() => {
     poll();
@@ -245,7 +266,8 @@ export default function PreviewWorkspace({ conversionId }: { conversionId: strin
   const handleRetry = useCallback(async () => {
     setRetrying(true);
     try {
-      const res = await fetch(`/api/jobs/${conversionId}/retry`, { method: "POST" });
+      const headers = await getAuthHeaders();
+      const res = await fetch(`/api/jobs/${conversionId}/retry`, { method: "POST", headers });
       const data = await res.json();
       if (data.ok) {
         setJobStatus("queued");
@@ -258,7 +280,7 @@ export default function PreviewWorkspace({ conversionId }: { conversionId: strin
     } finally {
       setRetrying(false);
     }
-  }, [conversionId, poll, showToast]);
+  }, [conversionId, getAuthHeaders, poll, showToast]);
 
   // ── Export ────────────────────────────────────────────────────────────────
   const exportFile = useCallback(async (format: Format) => {
@@ -319,197 +341,230 @@ export default function PreviewWorkspace({ conversionId }: { conversionId: strin
     setSummary(calculateConversionSummary(updated, active?.bankDetected ?? null, active?.currencySymbol ?? "₹"));
   }, [activeSheetId, active]);
 
-  // ── Loading / processing states ───────────────────────────────────────────
-  if (jobStatus === null) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50">
-        <Loader2 size={32} className="animate-spin text-primary-500" />
-      </div>
-    );
-  }
+  // ── Unified shell: always keep left UserSidebar + top navbar ──────────────
+  const balanceMatches =
+    summary != null &&
+    Math.abs(summary.openingBalance + summary.totalCredit - summary.totalDebit - summary.closingBalance) < 0.05;
 
-  if (jobStatus !== "ready" && sheets.length === 0) {
-    const isTerminal = jobStatus === "failed";
-    const progress = jobPoll && jobPoll.chunksTotal > 0
+  const isLoadingJob = jobStatus === null;
+  const isNotReady = jobStatus !== null && jobStatus !== "ready" && sheets.length === 0;
+  const isTerminal = jobStatus === "failed";
+  const progress =
+    jobPoll && jobPoll.chunksTotal > 0
       ? Math.round((jobPoll.chunksDone / jobPoll.chunksTotal) * 100)
       : null;
 
-    return (
-      <div className="min-h-screen flex flex-col items-center justify-center gap-6 bg-slate-50 p-6">
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-8 w-full max-w-sm flex flex-col items-center gap-4">
-          {!isTerminal && <Loader2 size={36} className="animate-spin text-primary-500" />}
-          <h2 className="text-lg font-bold text-slate-800 text-center">
-            {STATUS_LABELS[jobStatus] ?? "Processing…"}
-          </h2>
-          {progress !== null && (
-            <div className="w-full">
-              <div className="flex justify-between text-xs text-slate-400 mb-1">
-                <span>{jobPoll?.chunksDone ?? 0} / {jobPoll?.chunksTotal ?? 0} chunks</span>
-                <span>{progress}%</span>
-              </div>
-              <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
-                <div
-                  className="h-2 bg-primary-500 rounded-full transition-all duration-500"
-                  style={{ width: `${progress}%` }}
-                />
-              </div>
-            </div>
-          )}
-          {isTerminal && (
-            <>
-              <p className="text-sm text-slate-500 text-center">
-                Couldn&apos;t finish this conversion.
-                {jobPoll?.supportRef && (
-                  <span className="block mt-1 text-xs text-slate-400">Ref: {jobPoll.supportRef}</span>
-                )}
-              </p>
-              {jobStatus === "failed" && (
-                <button
-                  onClick={handleRetry}
-                  disabled={retrying || (retryAfterMs > Date.now())}
-                  className="w-full px-4 py-2 bg-primary-600 text-white rounded-xl text-sm font-medium disabled:opacity-50"
-                >
-                  {retrying ? "Retrying…" : "Retry conversion"}
-                </button>
-              )}
-              <Link href="/app" className="text-sm text-slate-500 hover:underline">
-                Start a new conversion
-              </Link>
-            </>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  // ── Ready state ───────────────────────────────────────────────────────────
   return (
-    <div className="flex flex-col h-screen bg-slate-50">
-      <nav className="flex items-center h-14 px-4 bg-white border-b border-slate-200 gap-3">
-        <Link href="/app" className="flex items-center gap-2 text-slate-800">
-          <ChevronLeft size={18} />
-          <FileSpreadsheet size={20} className="text-primary-600" />
-          <span className="font-bold text-sm">StatementToExcel</span>
-        </Link>
-        <span className="truncate text-sm text-slate-500">{fileName}</span>
-        <div className="flex-1" />
-        <Link
-          href="/app"
-          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-        >
-          <Upload size={13} />
-          Upload another PDF
-        </Link>
-        <Link
-          href="/pricing"
-          title={planLabel}
-          className="hidden sm:inline-flex rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100"
-        >
-          {planLabel}
-        </Link>
-        {isSignedIn ? (
-          <button
-            type="button"
-            aria-label="Signed-in account"
-            title={accountInitial ? `Signed in as ${accountInitial}` : "Signed-in account"}
-            className="flex h-8 w-8 items-center justify-center rounded-full bg-primary-100 text-sm font-semibold text-primary-700"
-          >
-            {accountInitial || <UserRound size={16} />}
-          </button>
-        ) : (
-          <button onClick={() => setShowLogin(true)} className="text-sm text-slate-600 hover:underline">
-            Sign in
-          </button>
-        )}
-        <div className="flex gap-1">
-          {(["xlsx", "csv", "iif", "json"] as Format[]).map((format) => (
-            <button
-              key={format}
-              onClick={() => exportFile(format)}
-              className="inline-flex items-center gap-1 rounded-lg bg-primary-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-primary-700"
+    <div className="admin-theme min-h-screen">
+      <SidebarProvider defaultOpen={true}>
+        <UserSidebar
+          isSignedIn={isSignedIn}
+          activePath="preview"
+          onRequestLogin={() => setShowLogin(true)}
+          onOpenPayg={() => setShowTrialOffer(true)}
+        />
+        <SidebarInset className="flex flex-col h-screen bg-slate-50">
+          <nav className="flex items-center h-14 px-4 bg-white border-b border-slate-200 gap-2.5 shrink-0">
+            <SidebarTrigger />
+            <div className="h-4 w-px bg-slate-200" />
+            <Link href="/app" className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 shrink-0">
+              <ChevronLeft size={15} />
+              <span className="hidden sm:inline">Back</span>
+            </Link>
+            <span className="truncate text-xs font-medium text-slate-800 max-w-[160px] md:max-w-[260px]">
+              {fileName || "Statement Preview"}
+            </span>
+            {balanceMatches && (
+              <Badge variant="success" className="hidden md:inline-flex gap-1 shrink-0">
+                <CheckCircle2 className="h-3 w-3" />
+                Balance Verified
+              </Badge>
+            )}
+            <div className="flex-1" />
+            <Link
+              href="/app"
+              className="hidden sm:inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
-              <Download size={12} />
-              {format.toUpperCase()}
+              <Upload size={13} />
+              New PDF
+            </Link>
+            <button
+              type="button"
+              onClick={() => setShowTrialOffer(true)}
+              title={planLabel}
+              className="hidden lg:inline-flex rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100"
+            >
+              Buy Pages
             </button>
-          ))}
-        </div>
-      </nav>
+            {isSignedIn ? (
+              <button
+                type="button"
+                aria-label="Signed-in account"
+                title={accountInitial ? `Signed in as ${accountInitial}` : "Signed-in account"}
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-primary-100 text-sm font-semibold text-primary-700 shrink-0"
+              >
+                {accountInitial || <UserRound size={16} />}
+              </button>
+            ) : (
+              <button
+                onClick={() => setShowLogin(true)}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 shrink-0"
+              >
+                Sign in
+              </button>
+            )}
+            {!isLoadingJob && !isNotReady && (
+              <div className="flex gap-1 shrink-0">
+                {(["xlsx", "csv", "iif", "json"] as Format[]).map((format) => (
+                  <button
+                    key={format}
+                    onClick={() => exportFile(format)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                  >
+                    <Download size={12} />
+                    <span className="hidden sm:inline">{format.toUpperCase()}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </nav>
 
-      <main className="flex-1 min-h-0 p-4 flex flex-col gap-4">
-        {/* Summary cards */}
-        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 flex-shrink-0">
-          {[
-            ["Total Transactions", summary?.totalTransactions ?? transactions.length, "text-slate-800"],
-            ["Bank Detected", summary?.bankName ?? active?.bankDetected ?? "Parsed with AI", "text-primary-700"],
-            ["Total Debit (Out)", `${summary?.currencySymbol ?? active?.currencySymbol}${(summary?.totalDebit ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, "text-rose-600"],
-            ["Total Credit (In)", `${summary?.currencySymbol ?? active?.currencySymbol}${(summary?.totalCredit ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, "text-emerald-600"],
-            ["Opening Balance", `${summary?.currencySymbol ?? active?.currencySymbol}${(summary?.openingBalance ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, "text-slate-700"],
-            ["Closing Balance", `${summary?.currencySymbol ?? active?.currencySymbol}${(summary?.closingBalance ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, "text-slate-800"],
-          ].map(([label, value, color]) => (
-            <div key={String(label)} className="bg-white p-3 rounded-xl border border-slate-200/80 shadow-sm">
-              <p className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider mb-1">{label}</p>
-              <h4 className={`text-base font-bold ${color}`}>{value}</h4>
+          {isLoadingJob ? (
+            <div className="flex-1 flex items-center justify-center">
+              <Loader2 size={32} className="animate-spin text-blue-600" />
             </div>
-          ))}
-        </div>
+          ) : isNotReady ? (
+            <div className="flex-1 flex flex-col items-center justify-center gap-6 p-6">
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-8 w-full max-w-sm flex flex-col items-center gap-4">
+                {!isTerminal && <Loader2 size={36} className="animate-spin text-blue-600" />}
+                <h2 className="text-lg font-bold text-slate-800 text-center">
+                  {STATUS_LABELS[jobStatus!] ?? "Processing…"}
+                </h2>
+                {!isTerminal && progress !== null && (
+                  <div className="w-full space-y-1.5">
+                    <div className="flex justify-between text-xs text-slate-400">
+                      <span>{jobPoll?.chunksDone ?? 0} of {jobPoll?.chunksTotal ?? 0} sections</span>
+                      <span>{progress}%</span>
+                    </div>
+                    <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-2 bg-blue-600 rounded-full transition-all duration-500"
+                        style={{ width: `${progress}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+                {isTerminal && (
+                  <>
+                    <p className="text-sm text-slate-500 text-center">
+                      Couldn&apos;t finish this conversion.
+                      {jobPoll?.supportRef && (
+                        <span className="block mt-1 text-xs text-slate-400">Ref: {jobPoll.supportRef}</span>
+                      )}
+                    </p>
+                    {jobStatus === "failed" && (
+                      <button
+                        onClick={handleRetry}
+                        disabled={retrying || (retryAfterMs > Date.now())}
+                        className="w-full px-4 py-2 bg-blue-600 text-white rounded-xl text-sm font-medium disabled:opacity-50 hover:bg-blue-700"
+                      >
+                        {retrying ? "Retrying…" : "Retry conversion"}
+                      </button>
+                    )}
+                    <Link href="/app" className="text-sm text-slate-500 hover:underline">
+                      Start a new conversion
+                    </Link>
+                  </>
+                )}
+              </div>
+            </div>
+          ) : (
+            <main className="flex-1 min-h-0 p-4 flex flex-col gap-3 overflow-y-auto">
+            {/* Guest export sign-in prompt */}
+            {!isSignedIn && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50/80 px-4 py-2.5 shrink-0">
+                <div className="flex items-center gap-2 text-xs text-blue-900">
+                  <Lock className="h-4 w-4 text-blue-600 shrink-0" />
+                  <span>
+                    <strong>Preview ready!</strong> Sign in free with Google to unlock full downloads (Excel, CSV, QuickBooks, JSON).
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingExport("xlsx");
+                    setShowLogin(true);
+                  }}
+                  className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 shrink-0"
+                >
+                  Sign in &amp; Download Excel
+                </button>
+              </div>
+            )}
 
-        {/* Spreadsheet */}
-        <div className="flex-1 min-h-0">
-          {active && (
-            <Spreadsheet
-              transactions={transactions}
-              bankDetected={active.bankDetected}
-              isGhostMode={false}
-              onTransactionsChange={handleTransactionsChange}
-              sheets={sheets}
-              activeSheetId={activeSheetId}
-              onSheetsChange={setSheets}
-              onActiveSheetIdChange={setActiveSheetId}
-            />
+            {/* Summary cards */}
+            <div className="grid grid-cols-2 lg:grid-cols-6 gap-2.5 flex-shrink-0">
+              {[
+                ["Total Transactions", summary?.totalTransactions ?? transactions.length, "text-slate-800"],
+                ["Bank Detected", summary?.bankName ?? active?.bankDetected ?? "Parsed with AI", "text-primary-700"],
+                ["Total Debit (Out)", `${summary?.currencySymbol ?? active?.currencySymbol}${(summary?.totalDebit ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, "text-rose-600"],
+                ["Total Credit (In)", `${summary?.currencySymbol ?? active?.currencySymbol}${(summary?.totalCredit ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, "text-emerald-600"],
+                ["Opening Balance", `${summary?.currencySymbol ?? active?.currencySymbol}${(summary?.openingBalance ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, "text-slate-700"],
+                ["Closing Balance", `${summary?.currencySymbol ?? active?.currencySymbol}${(summary?.closingBalance ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, "text-slate-800"],
+              ].map(([label, value, color]) => (
+                <div key={String(label)} className="bg-white p-3 rounded-xl border border-slate-200/80 shadow-sm">
+                  <p className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider mb-1">{label}</p>
+                  <h4 className={`text-sm font-bold truncate ${color}`}>{value}</h4>
+                </div>
+              ))}
+            </div>
+
+            {/* Spreadsheet */}
+            <div className="flex-1 min-h-[420px]">
+              {active && (
+                <Spreadsheet
+                  transactions={transactions}
+                  bankDetected={active.bankDetected}
+                  isGhostMode={false}
+                  onTransactionsChange={handleTransactionsChange}
+                  sheets={sheets}
+                  activeSheetId={activeSheetId}
+                  onSheetsChange={setSheets}
+                  onActiveSheetIdChange={setActiveSheetId}
+                />
+              )}
+            </div>
+
+            {/* Compact bottom trust/reviews strip */}
+            <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2 rounded-xl border border-slate-200/80 bg-white px-4 py-2.5 text-[11px] text-slate-500 shrink-0">
+              <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                Zero-error row parsing &amp; balance check
+              </span>
+              <span>🔒 Files processed securely &amp; never shared</span>
+              <span>⭐ Trusted by accountants, CAs &amp; business owners</span>
+            </div>
+          </main>
           )}
-        </div>
-      </main>
+        </SidebarInset>
+      </SidebarProvider>
 
       <Modal
         isOpen={showTrialOffer}
         onClose={() => setShowTrialOffer(false)}
-        className="max-w-2xl"
+        className="max-w-xl p-0 bg-transparent border-0 shadow-none"
       >
-        <div className="text-center">
-          <p className="text-xs font-bold uppercase tracking-[0.16em] text-primary-700">
-            {hasDownloaded ? "Download complete" : "Your free preview is ready"}
-          </p>
-          <h2 className="mt-2 text-2xl font-bold text-slate-900">
-            {hasDownloaded ? "Ready for your next statement?" : "Need to convert the rest of your statement?"}
-          </h2>
-          <p className="mx-auto mt-3 max-w-xl text-sm leading-6 text-slate-600">
-            {hasDownloaded
-              ? "Your preview file is ready. The plans below include unlimited conversions for future statements."
-              : "The free trial extracts up to 3 text pages, or 1 scanned page. The plans below include unlimited conversions."}
-          </p>
-        </div>
-
-        <div className="mt-6 grid gap-4 sm:grid-cols-2">
-          <div className="rounded-2xl border border-slate-200 p-5">
-            <p className="text-sm font-semibold text-slate-700">Monthly Unlimited</p>
-            <p className="mt-2 text-3xl font-extrabold text-slate-900">
-              ${MONTHLY_PRICE_USD}<span className="text-sm font-medium text-slate-500"> / month</span>
-            </p>
-            <p className="mt-2 text-sm text-slate-600">Unlimited conversions while subscribed. Cancel anytime.</p>
-          </div>
-
-          <div className="rounded-2xl border-2 border-primary-500 bg-primary-50/50 p-5">
-            <p className="text-sm font-semibold text-slate-700">Lifetime Access</p>
-            <p className="mt-2 text-3xl font-extrabold text-slate-900">
-              ${LIFETIME_PRICE_USD}<span className="text-sm font-medium text-slate-500"> one-time</span>
-            </p>
-            <p className="mt-2 text-sm text-slate-600">Pay once for unlimited conversions, forever.</p>
-          </div>
-        </div>
-
-        <p className="mt-5 text-center text-xs text-slate-500">
-          Close this message anytime to continue using your preview.
-        </p>
+        <PaygSliderCard
+          compact
+          onNeedsAuth={() => {
+            setShowTrialOffer(false);
+            setShowLogin(true);
+          }}
+          onPaymentSuccess={() => {
+            setShowTrialOffer(false);
+            showToast("Payment successful! Your page balance is ready to use.", "success");
+          }}
+        />
       </Modal>
 
       {showLogin && (
@@ -519,9 +574,25 @@ export default function PreviewWorkspace({ conversionId }: { conversionId: strin
           onLoginSuccess={async () => {
             setShowLogin(false);
             setIsSignedIn(true);
+            // Link guest session & prior jobs to the newly authenticated user before exporting
+            if (supabase) {
+              const { data: sessionData } = await supabase.auth.getSession();
+              const token = sessionData.session?.access_token;
+              if (token) {
+                await fetch("/api/session", {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${token}`,
+                  },
+                  body: JSON.stringify({}),
+                }).catch(() => {});
+              }
+            }
             const format = pendingExport;
             setPendingExport(null);
             if (format) await exportFile(format);
+            else void poll();
           }}
         />
       )}

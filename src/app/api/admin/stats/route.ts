@@ -25,25 +25,33 @@ export async function GET(request: NextRequest) {
       .from("user_usage")
       .select("user_id, conversions_used, plan, profession, paid_credits, trial_consumed_at");
 
-    // ── Signup country attribution ────────────────────────────────────────────
+    // ── Signup country attribution (+ guest -> user link fallback) ───────────
     const { data: attributionData } = await supabaseAdmin
       .from("user_attribution")
-      .select("user_id, acquisition_country");
+      .select("user_id, acquisition_country, guest_session_id");
 
     // ── 3. gemini_attempts — real AI usage per job ────────────────────────────
-    const { data: attemptData } = await supabaseAdmin
+    const { data: attemptData, error: attemptErr } = await supabaseAdmin
       .from("gemini_attempts")
       .select("job_id, owner_type, owner_id, input_tokens, output_tokens, total_tokens, estimated_cost_usd, started_at, ended_at, duration_ms, status, model")
-      .eq("status", "succeeded")
+      .in("status", ["succeeded", "invalid_json"])
       .order("started_at", { ascending: false })
       .limit(5000);
+    if (attemptErr) {
+      console.error("[admin/stats] gemini_attempts query failed:", attemptErr.code, attemptErr.message);
+    } else {
+      console.log("[admin/stats] loaded gemini_attempts:", attemptData?.length ?? 0);
+    }
 
     // ── 4. conversion_jobs — real conversions ────────────────────────────────
-    const { data: jobData } = await supabaseAdmin
+    const { data: jobData, error: jobErr } = await supabaseAdmin
       .from("conversion_jobs")
       .select("id, owner_type, owner_id, user_id, guest_session_id, status, created_at, filename, extraction_kind, chunks_total")
       .order("created_at", { ascending: false })
       .limit(2000);
+    if (jobErr) {
+      console.error("[admin/stats] conversion_jobs query failed:", jobErr.code, jobErr.message);
+    }
 
     // ── 5. payments ──────────────────────────────────────────────────────────
     const { data: paymentData } = await supabaseAdmin
@@ -60,7 +68,7 @@ export async function GET(request: NextRequest) {
     const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString();
     const { data: analyticsData } = await supabaseAdmin
       .from("analytics_events")
-      .select("event_type, country_code, city, created_at, owner_type, metadata")
+      .select("event_type, page, country_code, city, created_at, owner_type, metadata")
       .gte("created_at", sevenDaysAgo)
       .order("created_at", { ascending: false })
       .limit(10000);
@@ -77,8 +85,12 @@ export async function GET(request: NextRequest) {
     }
 
     const countryByUser: Record<string, string | null> = {};
+    const userByGuestAttribution: Record<string, string> = {};
     for (const attribution of attributionData || []) {
       countryByUser[attribution.user_id] = attribution.acquisition_country;
+      if (attribution.guest_session_id) {
+        userByGuestAttribution[attribution.guest_session_id as string] = attribution.user_id as string;
+      }
     }
 
     // Guest lookup by id
@@ -91,27 +103,71 @@ export async function GET(request: NextRequest) {
     }> = {};
     const locationByLinkedUser: Record<string, { country: string | null; city: string | null }> = {};
     for (const g of guestData || []) {
+      const linkedUser = (g.linked_user_id as string | null) || userByGuestAttribution[g.id as string] || null;
       guestMap[g.id] = {
-        linkedUserId: g.linked_user_id,
+        linkedUserId: linkedUser,
         trialUsed: g.trial_used,
         country: g.country_code,
         city: g.city,
         region: g.region,
       };
-      if (g.linked_user_id && !locationByLinkedUser[g.linked_user_id]) {
-        locationByLinkedUser[g.linked_user_id] = { country: g.country_code, city: g.city };
+      if (linkedUser && !locationByLinkedUser[linkedUser]) {
+        locationByLinkedUser[linkedUser] = { country: g.country_code, city: g.city };
       }
     }
+    // Build guest-session token usage directly by guest_session_id (even if never signed up)
+    const aiByGuest: Record<string, { input: number; output: number; total: number; cost: number; calls: number }> = {};
+    const jobsByGuest: Record<string, number> = {};
+    const jobGuestMap: Record<string, string> = {};
+    for (const j of jobData || []) {
+      const gid = (j.guest_session_id as string | null) || (j.owner_type === "guest" ? (j.owner_id as string) : null);
+      if (gid) {
+        jobGuestMap[j.id] = gid;
+        if (j.status === "ready") {
+          jobsByGuest[gid] = (jobsByGuest[gid] || 0) + 1;
+        }
+      }
+    }
+    for (const a of attemptData || []) {
+      const inp = Number(a.input_tokens) || 0;
+      const out = Number(a.output_tokens) || 0;
+      const tot = Number(a.total_tokens) || inp + out;
+      const cost = Number(a.estimated_cost_usd) || 0;
+      const gid =
+        a.owner_type === "guest"
+          ? (a.owner_id as string)
+          : a.job_id && jobGuestMap[a.job_id as string]
+            ? jobGuestMap[a.job_id as string]
+            : null;
+      if (gid) {
+        if (!aiByGuest[gid]) aiByGuest[gid] = { input: 0, output: 0, total: 0, cost: 0, calls: 0 };
+        aiByGuest[gid].input += inp;
+        aiByGuest[gid].output += out;
+        aiByGuest[gid].total += tot;
+        aiByGuest[gid].cost += cost;
+        aiByGuest[gid].calls += 1;
+      }
+    }
+
     const guestSessions = (guestData || [])
-      .map(g => ({
-        id: g.id,
-        country: g.country_code,
-        city: g.city,
-        region: g.region,
-        createdAt: g.created_at,
-        trialUsed: Boolean(g.trial_used),
-        linked: Boolean(g.linked_user_id),
-      }))
+      .map(g => {
+        const ai = aiByGuest[g.id as string] || { input: 0, output: 0, total: 0, cost: 0, calls: 0 };
+        return {
+          id: g.id,
+          country: g.country_code,
+          city: g.city,
+          region: g.region,
+          createdAt: g.created_at,
+          trialUsed: Boolean(g.trial_used),
+          linked: Boolean(g.linked_user_id || userByGuestAttribution[g.id as string]),
+          conversions: jobsByGuest[g.id as string] || 0,
+          inputTokens: ai.input,
+          outputTokens: ai.output,
+          totalTokens: ai.total,
+          estimatedCostUsd: ai.cost,
+          aiCalls: ai.calls,
+        };
+      })
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
     // Payments per user
@@ -122,6 +178,12 @@ export async function GET(request: NextRequest) {
       }
       paymentMap[p.user_id].totalPaid += Number(p.price) || 0;
       if (p.plan === "lifetime") paymentMap[p.user_id].plan = "lifetime";
+    }
+
+    // Build job lookup for fallback user attribution
+    const jobUserMap: Record<string, string> = {};
+    for (const j of jobData || []) {
+      if (j.user_id) jobUserMap[j.id] = j.user_id as string;
     }
 
     // Gemini usage aggregated per owner
@@ -135,11 +197,17 @@ export async function GET(request: NextRequest) {
       const cost = Number(a.estimated_cost_usd) || 0;
       globalInput += inp; globalOutput += out; globalTotal += tot; globalCost += cost;
 
-      // Resolve owner: if guest, try to find linked user
+      // Resolve owner: prefer user owner_id, then linked guest, then conversion_jobs.user_id
       let resolvedOwnerId = a.owner_id as string;
       if (a.owner_type === "guest") {
         const guest = guestMap[a.owner_id as string];
-        if (guest?.linkedUserId) resolvedOwnerId = guest.linkedUserId;
+        if (guest?.linkedUserId) {
+          resolvedOwnerId = guest.linkedUserId;
+        } else if (a.job_id && jobUserMap[a.job_id as string]) {
+          resolvedOwnerId = jobUserMap[a.job_id as string];
+        }
+      } else if (!resolvedOwnerId && a.job_id && jobUserMap[a.job_id as string]) {
+        resolvedOwnerId = jobUserMap[a.job_id as string];
       }
 
       if (!aiByOwner[resolvedOwnerId]) aiByOwner[resolvedOwnerId] = { input: 0, output: 0, total: 0, cost: 0, calls: 0 };
@@ -150,12 +218,17 @@ export async function GET(request: NextRequest) {
       aiByOwner[resolvedOwnerId].calls += 1;
     }
 
-    // Conversions per user
+    // Conversions per user (also credit guest jobs linked via guestMap / user_attribution)
     const jobsByUser: Record<string, number> = {};
     const successfulJobsCount = (jobData || []).filter(j => j.status === "ready").length;
     for (const j of jobData || []) {
-      if (j.status === "ready" && j.user_id) {
-        jobsByUser[j.user_id] = (jobsByUser[j.user_id] || 0) + 1;
+      if (j.status !== "ready") continue;
+      const uid =
+        (j.user_id as string | null) ||
+        (j.guest_session_id ? guestMap[j.guest_session_id as string]?.linkedUserId : null) ||
+        (j.owner_type === "guest" ? guestMap[j.owner_id as string]?.linkedUserId : null);
+      if (uid) {
+        jobsByUser[uid] = (jobsByUser[uid] || 0) + 1;
       }
     }
 
@@ -271,6 +344,21 @@ export async function GET(request: NextRequest) {
       .sort((a, b) => a[0].localeCompare(b[0]))
       .map(([date, count]) => ({ date, count }));
 
+    // Top CTA source pages & button slots (last 7 days)
+    const ctaMap: Record<string, { page: string; ctaSlot: string; clicks: number }> = {};
+    for (const e of events) {
+      if (e.event_type !== "cta_click") continue;
+      const page = (e.page as string) || "/";
+      const meta = (e.metadata as { ctaSlot?: string } | null) || {};
+      const ctaSlot = meta.ctaSlot || "unknown";
+      const key = `${page}::${ctaSlot}`;
+      if (!ctaMap[key]) ctaMap[key] = { page, ctaSlot, clicks: 0 };
+      ctaMap[key].clicks += 1;
+    }
+    const topCtaPages = Object.values(ctaMap)
+      .sort((a, b) => b.clicks - a.clicks)
+      .slice(0, 25);
+
     return NextResponse.json({
       success: true,
       summary: {
@@ -291,6 +379,7 @@ export async function GET(request: NextRequest) {
         funnel: funnelCounts,
         topCountries,
         eventsPerDay,
+        topCtaPages,
       },
     });
   } catch (err) {

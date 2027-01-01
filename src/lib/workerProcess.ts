@@ -193,7 +193,24 @@ export async function processJob(jobId: string): Promise<{ ok: boolean; code?: s
         });
         throw new Error("invalid_json");
       }
-      if (!Array.isArray(parsed.transactions)) throw new Error("invalid_json");
+      if (!Array.isArray(parsed.transactions)) {
+        await completeAttempt(attemptId, {
+          status: "invalid_json",
+          ended_at: new Date().toISOString(),
+          duration_ms: Date.now() - started,
+          input_tokens: result.usage.input_tokens,
+          output_tokens: result.usage.output_tokens,
+          total_tokens: result.usage.total_tokens,
+          cached_tokens: result.usage.cached_tokens,
+          thinking_tokens: result.usage.thinking_tokens,
+          raw_usage: result.usage.raw,
+          estimated_cost_usd: estimateCostUsd(result.usage.input_tokens, result.usage.output_tokens),
+          sanitized_error: "missing_transactions_array",
+          finish_reason: result.finishReason,
+          provider_response_id: result.providerResponseId,
+        });
+        throw new Error("invalid_json");
+      }
 
       await completeAttempt(attemptId, {
         status: "succeeded",

@@ -7,17 +7,25 @@ import {
   PER_CONVERSION_PRICE_USD,
   LIFETIME_OFFER_LIMIT,
   priceToSmallestUnit,
+  calculatePaygPrice,
+  currencyFromCountry,
 } from "@/lib/pricing";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(request: NextRequest) {
   try {
-    const { plan } = await request.json();
+    const body = await request.json();
+    const { plan, textPages, ocrPages } = body as {
+      plan?: string;
+      textPages?: number;
+      ocrPages?: number;
+    };
 
-    if (plan !== "lifetime" && plan !== "per_conversion") {
+    const isPaygPages = plan === "payg_pages";
+    if (!isPaygPages && plan !== "lifetime" && plan !== "per_conversion") {
       return NextResponse.json(
-        { success: false, error: "Missing or invalid plan. Use 'lifetime' or 'per_conversion'." },
+        { success: false, error: "Invalid plan. Use 'payg_pages'." },
         { status: 400 }
       );
     }
@@ -57,11 +65,33 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    const priceUSD = plan === "lifetime" ? LIFETIME_PRICE_USD : PER_CONVERSION_PRICE_USD;
-    const filename = plan === "lifetime" ? "Lifetime Access" : "Per Conversion Credit";
-    const documentSize = "Plan";
+    // ── Server-side geo-pricing & amount calculation ────────────────
+    const country =
+      request.headers.get("x-vercel-ip-country") ||
+      request.headers.get("cf-ipcountry") ||
+      "US";
+    const paygCalc = isPaygPages
+      ? calculatePaygPrice(textPages ?? 0, ocrPages ?? 0, currencyFromCountry(country))
+      : null;
 
-    // ── Lifetime sold-out check ─────────────────────────────────────
+    const orderCurrency = paygCalc ? paygCalc.currency : "USD";
+    const orderAmountMinor = paygCalc
+      ? paygCalc.smallestUnit
+      : priceToSmallestUnit(plan === "lifetime" ? LIFETIME_PRICE_USD : PER_CONVERSION_PRICE_USD);
+    const orderPrice = paygCalc
+      ? paygCalc.total
+      : plan === "lifetime"
+        ? LIFETIME_PRICE_USD
+        : PER_CONVERSION_PRICE_USD;
+    const filename = paygCalc
+      ? `PAYG Credits (${paygCalc.textPages} text, ${paygCalc.ocrPages} OCR)`
+      : plan === "lifetime"
+        ? "Lifetime Access"
+        : "Per Conversion Credit";
+    const documentSize = paygCalc ? "PAYG Pages" : "Plan";
+    const dbPlan = isPaygPages ? "per_conversion" : plan;
+
+    // ── Lifetime sold-out check (legacy) ────────────────────────────
     if (plan === "lifetime") {
       const { count, error: countError } = await supabaseAdmin
         .from("payments")
@@ -89,6 +119,17 @@ export async function POST(request: NextRequest) {
     const razorpayAuth = Buffer.from(`${razorpayKeyId}:${razorpayKeySecret}`).toString("base64");
     const clickId = validAffitorClickId(request.cookies.get("affitor_click_id")?.value) || "";
 
+    const notesPayload: Record<string, string | number> = {
+      plan: isPaygPages ? "payg_pages" : String(plan),
+      user_id: auth.ctx.userId,
+      affitor_click_id: clickId,
+      currency: orderCurrency,
+    };
+    if (paygCalc) {
+      notesPayload.text_pages = paygCalc.textPages;
+      notesPayload.ocr_pages = paygCalc.ocrPages;
+    }
+
     const razorpayResponse = await fetch("https://api.razorpay.com/v1/orders", {
       method: "POST",
       headers: {
@@ -96,14 +137,10 @@ export async function POST(request: NextRequest) {
         Authorization: `Basic ${razorpayAuth}`,
       },
       body: JSON.stringify({
-        amount: priceToSmallestUnit(priceUSD),
-        currency: "USD",
+        amount: orderAmountMinor,
+        currency: orderCurrency,
         receipt: `receipt_${Date.now()}_${auth.ctx.userId.slice(0, 8)}`,
-        notes: {
-          plan,
-          user_id: auth.ctx.userId,
-          affitor_click_id: clickId,
-        },
+        notes: notesPayload,
       }),
     });
 
@@ -124,18 +161,18 @@ export async function POST(request: NextRequest) {
       .insert({
         user_id: auth.ctx.userId,
         filename,
-        pages: 0,
+        pages: paygCalc ? paygCalc.textPages + paygCalc.ocrPages : 0,
         words: 0,
         characters: 0,
         size_score: 0,
         document_size: documentSize,
-        price: priceUSD,
-        currency: "USD",
+        price: orderPrice,
+        currency: orderCurrency,
         payment_status: "created",
         razorpay_order_id: razorpayOrder.id,
-        plan,
+        plan: dbPlan,
         affitor_click_id: clickId || null,
-        razorpay_raw_notes: { plan, user_id: auth.ctx.userId, affitor_click_id: clickId },
+        razorpay_raw_notes: notesPayload,
       })
       .select("id")
       .single();
@@ -151,11 +188,13 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       success: true,
       orderId: razorpayOrder.id,
-      amount: priceToSmallestUnit(priceUSD),
-      currency: "USD",
+      amount: orderAmountMinor,
+      currency: orderCurrency,
       paymentRecordId: paymentRecord.id,
-      plan,
-      priceUSD,
+      plan: isPaygPages ? "payg_pages" : plan,
+      price: orderPrice,
+      priceUSD: orderCurrency === "USD" ? orderPrice : undefined,
+      breakdown: paygCalc,
     });
   } catch (error) {
     console.error("Payment create-order error:", error);

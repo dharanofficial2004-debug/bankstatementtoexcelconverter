@@ -58,8 +58,22 @@ const nextConfig = {
   async headers() {
     return [
       {
-        // Enable Cross-Origin Isolation for all routes to unlock SharedArrayBuffer & WebGPU
-        source: "/:path*",
+        // Enable Cross-Origin Isolation only on /convert-browser for SharedArrayBuffer & WebGPU
+        // (Applying COEP/COOP globally blocks Razorpay's api.razorpay.com checkout iframe)
+        source: "/convert-browser",
+        headers: [
+          {
+            key: "Cross-Origin-Opener-Policy",
+            value: "same-origin",
+          },
+          {
+            key: "Cross-Origin-Embedder-Policy",
+            value: "credentialless",
+          },
+        ],
+      },
+      {
+        source: "/convert-browser/:path*",
         headers: [
           {
             key: "Cross-Origin-Opener-Policy",

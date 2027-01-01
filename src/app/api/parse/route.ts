@@ -1,6 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { resolveIdentity, withIdentityHeaders } from "@/lib/identity";
-import { parseStatementChunk } from "@/lib/vertexGemini";
+import {
+  parseStatementChunk,
+  recordAttempt,
+  completeAttempt,
+  estimateCostUsd,
+  VERTEX_MODEL,
+  VERTEX_LOCATION,
+  PRICING_VERSION,
+} from "@/lib/vertexGemini";
 import { customerMessage } from "@/lib/customerErrors";
 import { LIMITS, allowRate } from "@/lib/rateLimit";
 import crypto from "crypto";
@@ -107,7 +115,19 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Call Gemini
+    // Call Gemini & record token usage in gemini_attempts
+    const attemptId = await recordAttempt({
+      owner_type: identity.ownerType,
+      owner_id: identity.ownerId,
+      attempt_no: 1,
+      operation: "parse_chunk",
+      model: VERTEX_MODEL,
+      location: VERTEX_LOCATION,
+      endpoint: "generateContent",
+      status: "started",
+      pricing_version: PRICING_VERSION,
+    });
+    const geminiStarted = Date.now();
     let parsed: ParsedResponse;
     let usage: {
       input_tokens: number | null;
@@ -120,9 +140,49 @@ export async function POST(request: NextRequest) {
     
     try {
       const result = await parseStatementChunk(chunkText);
-      parsed = JSON.parse(result.text);
       usage = result.usage;
+      try {
+        parsed = JSON.parse(result.text);
+      } catch (parseErr) {
+        await completeAttempt(attemptId, {
+          status: "invalid_json",
+          ended_at: new Date().toISOString(),
+          duration_ms: Date.now() - geminiStarted,
+          input_tokens: result.usage.input_tokens,
+          output_tokens: result.usage.output_tokens,
+          total_tokens: result.usage.total_tokens,
+          cached_tokens: result.usage.cached_tokens,
+          thinking_tokens: result.usage.thinking_tokens,
+          raw_usage: result.usage.raw,
+          estimated_cost_usd: estimateCostUsd(result.usage.input_tokens, result.usage.output_tokens),
+          sanitized_error: "invalid_json",
+          finish_reason: result.finishReason,
+          provider_response_id: result.providerResponseId,
+        });
+        throw parseErr;
+      }
+      await completeAttempt(attemptId, {
+        status: "succeeded",
+        ended_at: new Date().toISOString(),
+        duration_ms: Date.now() - geminiStarted,
+        input_tokens: result.usage.input_tokens,
+        output_tokens: result.usage.output_tokens,
+        total_tokens: result.usage.total_tokens,
+        cached_tokens: result.usage.cached_tokens,
+        thinking_tokens: result.usage.thinking_tokens,
+        raw_usage: result.usage.raw,
+        estimated_cost_usd: estimateCostUsd(result.usage.input_tokens, result.usage.output_tokens),
+        finish_reason: result.finishReason,
+        provider_response_id: result.providerResponseId,
+      });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : "failed";
+      await completeAttempt(attemptId, {
+        status: msg.includes("JSON") ? "invalid_json" : "failed",
+        ended_at: new Date().toISOString(),
+        duration_ms: Date.now() - geminiStarted,
+        sanitized_error: msg.slice(0, 120),
+      });
       console.error("[parse] Gemini call failed:", err);
       return withIdentityHeaders(
         NextResponse.json(

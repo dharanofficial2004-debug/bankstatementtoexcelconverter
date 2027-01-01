@@ -3,6 +3,7 @@
 import React, { useState, useCallback, useRef } from "react";
 import { usePdfExtractor } from "@/hooks/usePdfExtractor";
 import { downloadExcel, verifyBalances, type Transaction } from "@/lib/excelExport";
+import { supabase } from "@/lib/supabase";
 
 type Stage =
   | "idle"
@@ -97,6 +98,15 @@ export default function BrowserConverter() {
       let detectedCurrency = "₹";
       const allNotices: string[] = [];
 
+      // Attach Supabase Bearer token if user is signed in so token usage is attributed to their account
+      const parseHeaders: Record<string, string> = { "Content-Type": "application/json" };
+      if (supabase) {
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (sessionData.session?.access_token) {
+          parseHeaders.Authorization = `Bearer ${sessionData.session.access_token}`;
+        }
+      }
+
       for (let i = 0; i < chunks.length; i++) {
         const chunk = chunks[i];
         
@@ -104,7 +114,7 @@ export default function BrowserConverter() {
         
         const response = await fetch("/api/parse", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: parseHeaders,
           body: JSON.stringify({ chunkText: chunk }),
         });
 

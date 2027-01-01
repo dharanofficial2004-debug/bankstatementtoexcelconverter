@@ -149,7 +149,7 @@ export async function getUsage(userId: string): Promise<UsageContext> {
   }
   const { data, error } = await supabaseAdmin
     .from("user_usage")
-    .select("conversions_used, plan, paid_credits, trial_consumed")
+    .select("conversions_used, plan, paid_credits, trial_consumed_at")
     .eq("user_id", userId)
     .maybeSingle();
 
@@ -165,7 +165,7 @@ export async function getUsage(userId: string): Promise<UsageContext> {
   const plan: UsageContext["plan"] =
     storedPlan === "lifetime" ? storedPlan : monthlyPlan ?? storedPlan;
   const conversionsUsed = Number(data?.conversions_used) || 0;
-  const trialConsumed = Boolean(data?.trial_consumed) || conversionsUsed >= 1;
+  const trialConsumed = Boolean(data?.trial_consumed_at) || conversionsUsed >= 1;
 
   return {
     conversionsUsed,

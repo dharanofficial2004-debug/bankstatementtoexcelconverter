@@ -188,3 +188,122 @@ export async function startPlanCheckout(
     return { needsAuth: false };
   }
 }
+
+export async function startPaygPageCheckout(
+  opts: {
+    textPages: number;
+    ocrPages: number;
+    customerName?: string;
+    customerEmail?: string;
+    designation?: string;
+  },
+  handlers: {
+    onProcessing: (processing: boolean) => void;
+    onSuccess: (details: { currency: string; amount: number }) => void;
+    onError: (message: string) => void;
+  }
+): Promise<{ needsAuth: boolean }> {
+  const { onProcessing, onSuccess, onError } = handlers;
+
+  if (!isSupabaseConfigured() || !supabase) {
+    onError("Payments are not configured.");
+    return { needsAuth: false };
+  }
+
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session) {
+    return { needsAuth: true };
+  }
+
+  onProcessing(true);
+
+  try {
+    const razorpayKeyId = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
+    if (!razorpayKeyId) {
+      throw new Error("Razorpay is not configured. Set NEXT_PUBLIC_RAZORPAY_KEY_ID.");
+    }
+
+    await loadRazorpay();
+
+    const createOrderRes = await fetch("/api/payment/create-order", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${session.access_token}`,
+      },
+      body: JSON.stringify({
+        plan: "payg_pages",
+        textPages: opts.textPages,
+        ocrPages: opts.ocrPages,
+      }),
+    });
+
+    const orderData = await createOrderRes.json();
+    if (!orderData.success) {
+      throw new Error(orderData.error || "Failed to create payment order");
+    }
+
+    const rzp = new window.Razorpay({
+      key: razorpayKeyId,
+      name: "StatementToExcel",
+      description: `Pay As You Go (${opts.textPages} normal, ${opts.ocrPages} OCR pages)`,
+      amount: orderData.amount,
+      currency: orderData.currency,
+      order_id: orderData.orderId,
+      prefill: {
+        name: opts.customerName || "",
+        email: opts.customerEmail || session.user.email || "",
+      },
+      notes: opts.designation ? { designation: opts.designation } : undefined,
+      theme: { color: "#2563EB" },
+      modal: {
+        ondismiss: function () {
+          onProcessing(false);
+        },
+      },
+      handler: async function (response: {
+        razorpay_order_id: string;
+        razorpay_payment_id: string;
+        razorpay_signature: string;
+      }) {
+        try {
+          const verifyRes = await fetch("/api/payment/verify", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${session.access_token}`,
+            },
+            body: JSON.stringify({
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature: response.razorpay_signature,
+              payment_record_id: orderData.paymentRecordId,
+            }),
+          });
+          const verifyData = await verifyRes.json();
+          if (verifyData.success) {
+            onSuccess({ currency: orderData.currency, amount: orderData.price });
+          } else {
+            onError(verifyData.error || "Payment verification failed");
+          }
+        } catch (err) {
+          onError(err instanceof Error ? err.message : "Payment verification failed");
+        } finally {
+          onProcessing(false);
+        }
+      },
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    rzp.on("payment.failed", function (response: any) {
+      onError(response.error?.description || "Payment failed");
+      onProcessing(false);
+    });
+    rzp.open();
+
+    return { needsAuth: false };
+  } catch (err) {
+    onError(err instanceof Error ? err.message : "Payment initialization failed");
+    onProcessing(false);
+    return { needsAuth: false };
+  }
+}

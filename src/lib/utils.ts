@@ -1,7 +1,9 @@
-// cn — merges class names without needing clsx or tailwind-merge.
-// Filters out falsy values and joins the rest with a space.
-export function cn(...inputs: (string | undefined | null | false | 0)[]): string {
-  return inputs.filter(Boolean).join(" ");
+import { clsx, type ClassValue } from "clsx";
+import { twMerge } from "tailwind-merge";
+
+// cn — merges Tailwind class names safely using clsx + tailwind-merge.
+export function cn(...inputs: ClassValue[]): string {
+  return twMerge(clsx(inputs));
 }
 
 export function formatCurrency(value: string | number): string {

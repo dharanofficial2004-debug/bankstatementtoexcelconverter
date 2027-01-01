@@ -63,11 +63,14 @@ const PARSE_PROMPT = `You are a passive text parser. Organize the statement text
 CRITICAL RULES:
 - Do NOT modify, re-calculate, scale, or assume decimal positions
 - If a row reads '2.00', the amount MUST be 2.00 exactly
-- Extract Cheque Number if present, otherwise leave empty string
+- Output plain numeric strings ONLY for debit, credit, and balance (no commas, no currency symbols, no Cr/Dr suffixes, e.g. "48501.00", not "48,501.00 Cr")
+- Preserve the complete transaction description: if a description wraps across multiple lines in the statement, merge all lines into the full description without truncating
+- Preserve the running balance on every row where a balance is printed in the statement (only leave balance "" if the statement does not print one for that row)
+- Extract Cheque Number if present, otherwise leave empty string ""
 - Do NOT invent transactions - if unreadable, omit it
 - OUTPUT STRICTLY VALID JSON ONLY
 
-Each transaction row array format: [date, description, debit, credit, balance, cheque_number, uncertain]
+Each transaction row MUST be an exact 7-element array: [date, description, debit, credit, balance, cheque_number, uncertain]
 - uncertain should be "true" or "false" string (not boolean)`;
 
 export async function parseStatementChunk(text: string): Promise<GeminiCallResult> {
@@ -98,7 +101,7 @@ export async function parseStatementChunk(text: string): Promise<GeminiCallResul
       body: JSON.stringify({
         contents: [{ role: "user", parts: [{ text: `${PARSE_PROMPT}\n\nExtract transactions from this bank statement:\n\n${text}` }] }],
         generationConfig: {
-          temperature: 0.2,
+          temperature: 0,
           thinkingConfig: { thinkingBudget: 0 }, // Disable thinking tokens for faster response
           responseMimeType: "application/json",
           responseSchema: {
@@ -208,10 +211,13 @@ export async function parseStatementChunk(text: string): Promise<GeminiCallResul
 }
 
 export async function recordAttempt(row: Record<string, unknown>): Promise<string | null> {
-  if (!supabaseAdmin) return null;
+  if (!supabaseAdmin) {
+    console.error("[gemini_attempts] supabaseAdmin is not configured");
+    return null;
+  }
   const { data, error } = await supabaseAdmin.from("gemini_attempts").insert(row).select("id").single();
   if (error) {
-    console.error("[gemini_attempts] insert failed");
+    console.error("[gemini_attempts] insert failed:", error.code, error.message, error.details);
     return null;
   }
   return data?.id ?? null;
@@ -219,9 +225,157 @@ export async function recordAttempt(row: Record<string, unknown>): Promise<strin
 
 export async function completeAttempt(id: string | null, patch: Record<string, unknown>) {
   if (!supabaseAdmin || !id) return;
-  await supabaseAdmin.from("gemini_attempts").update(patch).eq("id", id);
+  const { error } = await supabaseAdmin.from("gemini_attempts").update(patch).eq("id", id);
+  if (error) {
+    console.error("[gemini_attempts] update failed:", error.code, error.message, error.details);
+  }
 }
 
 export function newIdempotencyKey(jobId: string, chunkSeq: number, attempt: number) {
   return crypto.createHash("sha256").update(`${jobId}:${chunkSeq}:${attempt}`).digest("hex").slice(0, 32);
+}
+
+const OCR_PROMPT = `Extract ALL visible text from this scanned bank statement page accurately, preserving every row, date, description, debit amount, credit amount, balance, and cheque number line by line.
+Do NOT modify, round, or invent numbers. Output plain text only.`;
+
+/**
+ * OCR a single scanned PDF page or image using Vertex AI Gemini Vision.
+ * Feed the returned `text` into `parseStatementChunk(text)` to get the
+ * standard structured transaction JSON array.
+ */
+export async function ocrPageImageWithGemini(
+  base64Data: string,
+  mimeType: string = "image/png",
+  tracking?: {
+    jobId?: string;
+    ownerType?: "user" | "guest";
+    ownerId?: string;
+  }
+): Promise<GeminiCallResult> {
+  const project = process.env.GOOGLE_CLOUD_PROJECT_ID || "";
+  if (!project) throw new Error("vertex_unconfigured");
+  const accessToken = await getVertexAccessToken();
+  const vertexUrl = `https://aiplatform.googleapis.com/v1/projects/${project}/locations/${VERTEX_LOCATION}/publishers/google/models/${VERTEX_MODEL}:generateContent`;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 55000);
+
+  const cleanBase64 = base64Data.includes(",") ? base64Data.split(",")[1] : base64Data;
+  const attemptId = tracking
+    ? await recordAttempt({
+        job_id: tracking.jobId ?? null,
+        owner_type: tracking.ownerType ?? null,
+        owner_id: tracking.ownerId ?? null,
+        attempt_no: 1,
+        operation: "ocr_page_vision",
+        model: VERTEX_MODEL,
+        location: VERTEX_LOCATION,
+        endpoint: "generateContent",
+        status: "started",
+        pricing_version: PRICING_VERSION,
+      })
+    : null;
+  const callStart = Date.now();
+
+  try {
+    const response = await fetch(vertexUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${accessToken}`,
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: OCR_PROMPT },
+              {
+                inlineData: {
+                  mimeType,
+                  data: cleanBase64,
+                },
+              },
+            ],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.1,
+          thinkingConfig: { thinkingBudget: 0 },
+        },
+      }),
+    });
+
+    const durationMs = Date.now() - callStart;
+    if (!response.ok) {
+      const errText = await response.text();
+      await completeAttempt(attemptId, {
+        status: "failed",
+        ended_at: new Date().toISOString(),
+        duration_ms: durationMs,
+        sanitized_error: `vertex_http_${response.status}`,
+      });
+      const err = new Error(`vertex_http_${response.status}`);
+      (err as Error & { body?: string }).body = errText.slice(0, 300);
+      throw err;
+    }
+
+    const data = await response.json();
+    const content = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
+    const meta = data.usageMetadata || {};
+    const input = typeof meta.promptTokenCount === "number" ? meta.promptTokenCount : null;
+    const output = typeof meta.candidatesTokenCount === "number" ? meta.candidatesTokenCount : null;
+    const total =
+      typeof meta.totalTokenCount === "number"
+        ? meta.totalTokenCount
+        : input != null && output != null
+          ? input + output
+          : null;
+    const cached = typeof meta.cachedContentTokenCount === "number" ? meta.cachedContentTokenCount : null;
+    const thinking = typeof meta.thoughtsTokenCount === "number" ? meta.thoughtsTokenCount : null;
+    const finishReason = data.candidates?.[0]?.finishReason || null;
+    const costUsd = estimateCostUsd(input, output);
+    const providerResponseId = data.responseId ? String(data.responseId) : null;
+
+    await completeAttempt(attemptId, {
+      status: "succeeded",
+      ended_at: new Date().toISOString(),
+      duration_ms: durationMs,
+      input_tokens: input,
+      output_tokens: output,
+      total_tokens: total,
+      cached_tokens: cached,
+      thinking_tokens: thinking,
+      raw_usage: meta,
+      estimated_cost_usd: costUsd,
+      finish_reason: finishReason,
+      provider_response_id: providerResponseId,
+    });
+
+    return {
+      text: content,
+      usage: {
+        input_tokens: input,
+        output_tokens: output,
+        total_tokens: total,
+        cached_tokens: cached,
+        thinking_tokens: thinking,
+        raw: meta,
+      },
+      providerResponseId,
+      finishReason,
+    };
+  } catch (err) {
+    if (attemptId && !(err instanceof Error && err.message.startsWith("vertex_http_"))) {
+      await completeAttempt(attemptId, {
+        status: "failed",
+        ended_at: new Date().toISOString(),
+        duration_ms: Date.now() - callStart,
+        sanitized_error: (err instanceof Error ? err.message : "failed").slice(0, 120),
+      });
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }

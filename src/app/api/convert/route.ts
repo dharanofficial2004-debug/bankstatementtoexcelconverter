@@ -2,7 +2,15 @@ import { NextRequest, NextResponse } from "next/server";
 import { resolveIdentity, withIdentityHeaders } from "@/lib/identity";
 import { assertJobOwner } from "@/lib/jobs";
 import { loadEntitlement, extractionLimits } from "@/lib/entitlements";
-import { parseStatementChunk } from "@/lib/vertexGemini";
+import {
+  parseStatementChunk,
+  recordAttempt,
+  completeAttempt,
+  estimateCostUsd,
+  VERTEX_MODEL,
+  VERTEX_LOCATION,
+  PRICING_VERSION,
+} from "@/lib/vertexGemini";
 import { customerMessage } from "@/lib/customerErrors";
 import { trackEvent } from "@/lib/analyticsServer";
 import { supabaseAdmin } from "@/lib/supabaseServer";
@@ -24,17 +32,38 @@ interface RawTx {
   uncertain?: boolean;
 }
 
+function parseNumericAmount(raw: number | string | undefined): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
+  const cleaned = String(raw)
+    .replace(/,/g, "")
+    .replace(/[^\d.-]/g, "")
+    .trim();
+  if (!cleaned || cleaned === "-" || cleaned === ".") return null;
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : null;
+}
+
 function formatTx(tx: RawTx, idx: number) {
-  const debitVal = Number(tx.debit) || 0;
-  const creditVal = Number(tx.credit) || 0;
-  const balanceVal = Number(tx.balance) || 0;
+  const debitVal = parseNumericAmount(tx.debit);
+  const creditVal = parseNumericAmount(tx.credit);
+  const balanceVal = parseNumericAmount(tx.balance);
   return {
     id: crypto.randomUUID(),
     date: String(tx.date || ""),
     description: String(tx.description || `Transaction ${idx + 1}`),
-    debit: debitVal > 0 ? debitVal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "",
-    credit: creditVal > 0 ? creditVal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "",
-    balance: balanceVal !== 0 ? balanceVal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "",
+    debit:
+      debitVal !== null && debitVal > 0
+        ? debitVal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+        : "",
+    credit:
+      creditVal !== null && creditVal > 0
+        ? creditVal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+        : "",
+    balance:
+      balanceVal !== null
+        ? balanceVal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+        : "",
     cheque_number: tx.cheque_number ? String(tx.cheque_number) : "",
     category: tx.category ? String(tx.category) : "",
     uncertain: tx.uncertain ? "true" : undefined,
@@ -129,11 +158,58 @@ export async function POST(request: NextRequest) {
       })
       .eq("id", jobId);
 
-    // ── 5. Call Gemini synchronously ───────────────────────────────────────
+    // ── 5. Call Gemini synchronously & record token usage ──────────────────
+    const attemptId = await recordAttempt({
+      job_id: jobId,
+      owner_type: identity.ownerType,
+      owner_id: identity.ownerId,
+      attempt_no: 1,
+      operation: "parse_statement",
+      model: VERTEX_MODEL,
+      location: VERTEX_LOCATION,
+      endpoint: "generateContent",
+      status: "started",
+      pricing_version: PRICING_VERSION,
+    });
+    const geminiStarted = Date.now();
     let parsed: { transactions?: RawTx[]; rows?: string[][]; bank_name?: string; currency_symbol?: string; notices?: string[] };
     try {
       const result = await parseStatementChunk(text);
-      const raw = JSON.parse(result.text);
+      let raw: { transactions?: RawTx[]; rows?: string[][]; bank_name?: string; currency_symbol?: string; notices?: string[] };
+      try {
+        raw = JSON.parse(result.text);
+      } catch {
+        await completeAttempt(attemptId, {
+          status: "invalid_json",
+          ended_at: new Date().toISOString(),
+          duration_ms: Date.now() - geminiStarted,
+          input_tokens: result.usage.input_tokens,
+          output_tokens: result.usage.output_tokens,
+          total_tokens: result.usage.total_tokens,
+          cached_tokens: result.usage.cached_tokens,
+          thinking_tokens: result.usage.thinking_tokens,
+          raw_usage: result.usage.raw,
+          estimated_cost_usd: estimateCostUsd(result.usage.input_tokens, result.usage.output_tokens),
+          sanitized_error: "invalid_json",
+          finish_reason: result.finishReason,
+          provider_response_id: result.providerResponseId,
+        });
+        throw new Error("invalid_json");
+      }
+      await completeAttempt(attemptId, {
+        status: "succeeded",
+        ended_at: new Date().toISOString(),
+        duration_ms: Date.now() - geminiStarted,
+        input_tokens: result.usage.input_tokens,
+        output_tokens: result.usage.output_tokens,
+        total_tokens: result.usage.total_tokens,
+        cached_tokens: result.usage.cached_tokens,
+        thinking_tokens: result.usage.thinking_tokens,
+        raw_usage: result.usage.raw,
+        estimated_cost_usd: estimateCostUsd(result.usage.input_tokens, result.usage.output_tokens),
+        finish_reason: result.finishReason,
+        provider_response_id: result.providerResponseId,
+      });
       // Gemini returns rows: [[date, desc, debit, credit, balance, cheque, uncertain], ...]
       // Normalize to transactions array of objects
       if (Array.isArray(raw?.rows) && raw.rows.length > 0 && !Array.isArray(raw?.transactions)) {
@@ -148,7 +224,16 @@ export async function POST(request: NextRequest) {
         }));
       }
       parsed = raw;
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "failed";
+      if (msg !== "invalid_json") {
+        await completeAttempt(attemptId, {
+          status: "failed",
+          ended_at: new Date().toISOString(),
+          duration_ms: Date.now() - geminiStarted,
+          sanitized_error: msg.slice(0, 120),
+        });
+      }
       await supabaseAdmin
         .from("conversion_jobs")
         .update({ status: "failed", progress_stage: "failed", last_error_code: "convert_failed", updated_at: new Date().toISOString() })
@@ -200,6 +285,32 @@ export async function POST(request: NextRequest) {
         NextResponse.json({ ok: false, error: customerMessage("server_busy"), code: "server_busy" }, { status: 503 }),
         setCookie
       );
+    }
+
+    // ── 6b. Mark trial used / increment conversions_used on completion ──────
+    if (identity.ownerType === "guest" && identity.guestSessionId) {
+      await supabaseAdmin
+        .from("guest_sessions")
+        .update({ trial_used: true })
+        .eq("id", identity.guestSessionId);
+    } else if (identity.ownerType === "user" && identity.userId) {
+      const { data: uRow } = await supabaseAdmin
+        .from("user_usage")
+        .select("conversions_used, paid_credits, trial_consumed_at")
+        .eq("user_id", identity.userId)
+        .maybeSingle();
+      const prevUsed = Number(uRow?.conversions_used) || 0;
+      const prevCredits = Number(uRow?.paid_credits) || 0;
+      const patch: Record<string, unknown> = {
+        user_id: identity.userId,
+        conversions_used: prevUsed + 1,
+      };
+      if (limits.isTrial && !uRow?.trial_consumed_at) {
+        patch.trial_consumed_at = new Date().toISOString();
+      } else if (!limits.isTrial && ent.plan !== "lifetime" && ent.plan !== "monthly" && prevCredits > 0) {
+        patch.paid_credits = Math.max(0, prevCredits - 1);
+      }
+      await supabaseAdmin.from("user_usage").upsert(patch, { onConflict: "user_id" });
     }
 
     // ── 7. Track event fire-and-forget ────────────────────────────────────

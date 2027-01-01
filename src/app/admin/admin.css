@@ -1,0 +1,68 @@
+.admin-theme {
+  --admin-background: 210 40% 98%;
+  --admin-foreground: 222.2 47.4% 11.2%;
+
+  --admin-card: 0 0% 100%;
+  --admin-card-foreground: 222.2 47.4% 11.2%;
+
+  --admin-popover: 0 0% 100%;
+  --admin-popover-foreground: 222.2 47.4% 11.2%;
+
+  --admin-primary: 221.2 83.2% 53.3%;
+  --admin-primary-foreground: 210 40% 98%;
+
+  --admin-secondary: 210 40% 96.1%;
+  --admin-secondary-foreground: 222.2 47.4% 11.2%;
+
+  --admin-muted: 210 40% 96.1%;
+  --admin-muted-foreground: 215.4 16.3% 46.9%;
+
+  --admin-accent: 210 40% 96.1%;
+  --admin-accent-foreground: 222.2 47.4% 11.2%;
+
+  --admin-destructive: 0 84.2% 60.2%;
+  --admin-destructive-foreground: 210 40% 98%;
+
+  --admin-border: 214.3 31.8% 91.4%;
+  --admin-input: 214.3 31.8% 91.4%;
+  --admin-ring: 221.2 83.2% 53.3%;
+
+  --admin-radius: 0.625rem;
+
+  /* Sidebar tokens */
+  --sidebar-background: 0 0% 100%;
+  --sidebar-foreground: 215.4 16.3% 35%;
+  --sidebar-primary: 221.2 83.2% 53.3%;
+  --sidebar-primary-foreground: 0 0% 100%;
+  --sidebar-accent: 214 100% 97%;
+  --sidebar-accent-foreground: 221.2 83.2% 45%;
+  --sidebar-border: 214.3 31.8% 91.4%;
+  --sidebar-ring: 221.2 83.2% 53.3%;
+
+  background-color: hsl(var(--admin-background));
+  color: hsl(var(--admin-foreground));
+}
+
+.admin-theme *,
+.admin-theme *::before,
+.admin-theme *::after {
+  border-color: hsl(var(--admin-border));
+}
+
+.admin-theme ::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.admin-theme ::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.admin-theme ::-webkit-scrollbar-thumb {
+  background-color: hsl(var(--admin-border));
+  border-radius: 9999px;
+}
+
+.admin-theme ::-webkit-scrollbar-thumb:hover {
+  background-color: hsl(var(--admin-muted-foreground) / 0.4);
+}

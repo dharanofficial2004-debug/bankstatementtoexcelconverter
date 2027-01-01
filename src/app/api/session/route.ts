@@ -60,6 +60,19 @@ export async function POST(request: NextRequest) {
       }
     }
     if (supabaseAdmin && identity.userId) {
+      // Permanently link this guest session & its prior jobs to the authenticated user
+      if (identity.guestSessionId) {
+        await supabaseAdmin
+          .from("guest_sessions")
+          .update({ linked_user_id: identity.userId })
+          .eq("id", identity.guestSessionId)
+          .is("linked_user_id", null);
+        await supabaseAdmin
+          .from("conversion_jobs")
+          .update({ user_id: identity.userId })
+          .eq("guest_session_id", identity.guestSessionId)
+          .is("user_id", null);
+      }
       const { data: existing } = await supabaseAdmin
         .from("user_attribution")
         .select("user_id, first_touch, acquisition_country")
